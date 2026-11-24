@@ -1,5 +1,6 @@
 import os
 import sqlite3
+from datetime import datetime
 from pathlib import Path
 from dotenv import load_dotenv
 from flask import Flask, jsonify, request
@@ -26,7 +27,13 @@ from database import (
     get_scan_details_by_id,
     log_security_event,
     get_security_logs,
-    DB_PATH
+    DB_PATH,
+    get_latest_file_history,
+    save_file_history,
+    get_file_history,
+    get_scan_timeline_trends,
+    get_latest_scan_distribution,
+    get_cumulative_scan_distribution
 )
 from scanner import scan_target
 from comparator import compare_scans
@@ -34,6 +41,14 @@ from comparator import compare_scans
 app = Flask(__name__)
 # Enable CORS to allow secure communication with your React frontend
 CORS(app)
+
+def get_file_mtime_str(file_path):
+    """Returns the actual OS file modification timestamp formatted as YYYY-MM-DD HH:MM:SS."""
+    try:
+        mtime = os.path.getmtime(file_path)
+        return datetime.fromtimestamp(mtime).strftime('%Y-%m-%d %H:%M:%S')
+    except OSError:
+        return None
 
 # Ensure database tables exist and default admin is provisioned securely on startup
 with app.app_context():
@@ -65,7 +80,6 @@ def login():
     username = data.get('username')
     password = data.get('password')
 
-    # Strict type and presence validation
     if not username or not password or not isinstance(username, str) or not isinstance(password, str):
         return jsonify({"success": False, "error": "Invalid username or password format"}), 400
 
@@ -102,7 +116,7 @@ def add_target():
 
     data = request.get_json() or {}
     target_path = data.get('target_path')
-    added_by = data.get('added_by', 1)  # Default to admin ID 1
+    added_by = data.get('added_by', 1)
 
     if not target_path or not isinstance(target_path, str):
         return jsonify({"success": False, "error": "Valid target path is required"}), 400
@@ -113,13 +127,11 @@ def add_target():
 
     is_directory = os.path.isdir(abs_path)
 
-    # Check if target already exists in database
     existing_targets = get_all_monitored_targets()
     matched_target = next((t for t in existing_targets if os.path.abspath(t['target_path']) == abs_path), None)
 
     if matched_target:
         target_id = matched_target['id']
-        # Do not overwrite baselines here; leave baseline intact for live comparison scanning
         log_security_event("Target Selected", f"Monitored target selected for inspection: {abs_path}", request.remote_addr)
         return jsonify({
             "success": True,
@@ -127,12 +139,10 @@ def add_target():
             "message": "Target selected successfully. Ready for integrity scan.",
         }), 200
 
-    # Otherwise, register new target in SQLite
     success, target_id, msg = add_monitored_target(abs_path, is_directory, added_by)
     if not success:
         return jsonify({"success": False, "error": msg}), 409
 
-    # Capture and store initial file baselines ONLY on first registration
     baseline_hashes = scan_target(abs_path, use_relative_paths=False)
     base_success, base_msg = save_baselines_for_target(target_id, baseline_hashes)
 
@@ -172,14 +182,12 @@ def refresh_target_baseline(target_id):
     if not os.path.exists(target_path):
         return jsonify({"success": False, "error": "Target path no longer exists on disk."}), 404
 
-    # Clear out existing baseline rows to prevent ghost deletions or duplicate conflicts
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
     cursor.execute("DELETE FROM file_baselines WHERE target_id = ?", (target_id,))
     conn.commit()
     conn.close()
 
-    # Capture fresh live hashes and save them as the new baseline
     baseline_hashes = scan_target(target_path, use_relative_paths=False)
     success, msg = save_baselines_for_target(target_id, baseline_hashes)
 
@@ -217,6 +225,8 @@ def trigger_scan():
         "Copied_Duplicate": []
     }
     total_files_scanned = 0
+    target_live_hashes = {}
+    target_db_baselines = {}
 
     for target in targets:
         target_path = target['target_path']
@@ -227,6 +237,9 @@ def trigger_scan():
 
         live_hashes = scan_target(target_path, use_relative_paths=False)
         db_baselines = get_baseline_dict_for_target(target_id)
+        
+        target_live_hashes.update(live_hashes)
+        target_db_baselines.update(db_baselines)
 
         report = compare_scans(db_baselines, live_hashes)
         total_files_scanned += len(live_hashes)
@@ -235,12 +248,97 @@ def trigger_scan():
             if status in overall_report:
                 overall_report[status].extend(items)
 
-    # Persist scan history and categorized results in SQLite
     scan_id = record_scan_history(triggered_by, total_files_scanned)
+    
     save_success = save_scan_results(scan_id, overall_report)
-
     if not save_success:
         return jsonify({"success": False, "error": "Scan executed, but failed to save findings to database."}), 500
+
+    # Reordered loop execution so newest actions (New files) are saved last and appear at the top of logs
+    for file_path in overall_report["Modified"]:
+        current_hash = target_live_hashes.get(file_path)
+        original_hash = target_db_baselines.get(file_path)
+        latest = get_latest_file_history(file_path)
+        previous_hash = latest["current_hash"] if latest else original_hash
+
+        save_file_history(
+            file_path=file_path,
+            original_hash=original_hash,
+            previous_hash=previous_hash,
+            current_hash=current_hash,
+            change_type="Modified",
+            verification_result="Hash mismatch",
+            scan_id=scan_id,
+            changed_at=get_file_mtime_str(file_path)
+        )
+
+    for file_path in overall_report["Deleted"]:
+        original_hash = target_db_baselines.get(file_path)
+        latest = get_latest_file_history(file_path)
+        previous_hash = latest["current_hash"] if latest else original_hash
+
+        save_file_history(
+            file_path=file_path,
+            old_path=None,
+            original_hash=original_hash,
+            previous_hash=previous_hash,
+            current_hash=None,
+            change_type="Deleted",
+            verification_result="File missing",
+            scan_id=scan_id
+        )
+
+    for item in overall_report["Renamed_Moved"]:
+        old_path = item["from"]
+        new_path = item["to"]
+        current_hash = target_live_hashes.get(new_path)
+        original_hash = target_db_baselines.get(old_path)
+        latest = get_latest_file_history(new_path)
+
+        save_file_history(
+            file_path=new_path,
+            old_path=old_path,
+            original_hash=original_hash,
+            previous_hash=latest["current_hash"] if latest else original_hash,
+            current_hash=current_hash,
+            change_type="Renamed_Moved",
+            verification_result="Hash matched original file",
+            scan_id=scan_id,
+            changed_at=get_file_mtime_str(new_path)
+        )
+
+    for item in overall_report["Copied_Duplicate"]:
+        new_copy = item["new_copy"]
+        original_source = item["original_source"]
+        current_hash = target_live_hashes.get(new_copy)
+        original_hash = target_db_baselines.get(original_source)
+        latest = get_latest_file_history(new_copy)
+
+        save_file_history(
+            file_path=new_copy,
+            original_hash=original_hash,
+            previous_hash=latest["current_hash"] if latest else None,
+            current_hash=current_hash,
+            change_type="Copied_Duplicate",
+            verification_result="Hash matches original source",
+            scan_id=scan_id,
+            changed_at=get_file_mtime_str(new_copy)
+        )
+
+    for file_path in overall_report["New"]:
+        current_hash = target_live_hashes.get(file_path)
+        latest = get_latest_file_history(file_path)
+
+        save_file_history(
+            file_path=file_path,
+            original_hash=latest["original_hash"] if latest else current_hash,
+            previous_hash=latest["current_hash"] if latest else None,
+            current_hash=current_hash,
+            change_type="New",
+            verification_result="New file detected",
+            scan_id=scan_id,
+            changed_at=get_file_mtime_str(file_path)
+        )
 
     log_security_event("Scan Executed", f"Integrity scan completed successfully (Scan ID: {scan_id}).", request.remote_addr)
 
@@ -251,6 +349,41 @@ def trigger_scan():
         "report": overall_report,
         "message": "Integrity scan completed and persisted successfully."
     }), 200
+
+
+@app.route('/api/file-history', methods=['GET'])
+def fetch_file_history():
+    """Retrieves file change history and forensic investigation audit logs."""
+    try:
+        history = get_file_history()
+        return jsonify({"success": True, "history": history}), 200
+    except Exception as exc:
+        return jsonify({"success": False, "error": str(exc)}), 500
+
+
+@app.route('/api/analytics/timeline', methods=['GET'])
+def get_analytics_timeline():
+    """Provides chronological scan trends for the forensic timeline graph."""
+    try:
+        timeline = get_scan_timeline_trends()
+        return jsonify({"success": True, "timeline": timeline}), 200
+    except Exception as exc:
+        return jsonify({"success": False, "error": str(exc)}), 500
+
+
+@app.route('/api/analytics/distribution', methods=['GET'])
+def get_analytics_distribution():
+    """Provides real-time file integrity status distribution for current and cumulative scans."""
+    try:
+        current = get_latest_scan_distribution()
+        cumulative = get_cumulative_scan_distribution()
+        return jsonify({
+            "success": True,
+            "current": current,
+            "cumulative": cumulative
+        }), 200
+    except Exception as exc:
+        return jsonify({"success": False, "error": str(exc)}), 500
 
 
 @app.route('/api/reports', methods=['GET'])
@@ -291,7 +424,6 @@ def browse_directory():
     """Provides directory listing, supporting multi-drive switching and permission handling."""
     req_path = request.args.get('path', '')
     
-    # Special handler to list system drives (C:, D:, etc.)
     if req_path == 'DRIVES' or req_path == 'computer':
         entries = []
         if os.name == 'nt':
@@ -317,7 +449,6 @@ def browse_directory():
             "entries": entries
         }), 200
 
-    # Default to user home directory for initial view
     if not req_path:
         abs_path = os.path.expanduser("~")
     else:
@@ -346,9 +477,7 @@ def browse_directory():
                 "is_dir": is_dir
             })
 
-        # Sort: directories first, then files alphabetically
         entries.sort(key=lambda x: (not x['is_dir'], x['name'].lower()))
-
         parent_path = os.path.dirname(abs_path).replace("\\", "/")
         
         return jsonify({
@@ -380,7 +509,6 @@ def search_directories():
 
     try:
         for root, dirs, files in os.walk(base_path):
-            # Limit depth to maintain performance and prevent system hangs
             rel_path = os.path.relpath(root, base_path)
             depth = 0 if rel_path == '.' else len(rel_path.split(os.sep))
             if depth > 4:

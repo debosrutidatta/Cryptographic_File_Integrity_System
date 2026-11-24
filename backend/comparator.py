@@ -1,3 +1,5 @@
+EMPTY_FILE_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
 def compare_scans(baseline_hashes, live_hashes):
     """
     Compares a baseline dictionary against a live scan dictionary.
@@ -38,6 +40,23 @@ def compare_scans(baseline_hashes, live_hashes):
     for live_path in unprocessed_live_paths:
         live_hash = live_hashes[live_path]
         
+        # Treat newly created empty (0-byte) files as genuinely New unless an exact file was renamed
+        if live_hash == EMPTY_FILE_SHA256:
+            unaccounted_deleted_empty = [
+                p for p in baseline_reverse_lookup.get(live_hash, [])
+                if p in results["Deleted"]
+            ]
+            if unaccounted_deleted_empty:
+                from_path = unaccounted_deleted_empty[0]
+                results["Renamed_Moved"].append({
+                    "from": from_path,
+                    "to": live_path
+                })
+                results["Deleted"].remove(from_path)
+            else:
+                results["New"].append(live_path)
+            continue
+
         if live_hash not in baseline_reverse_lookup:
             results["New"].append(live_path)
         else:
